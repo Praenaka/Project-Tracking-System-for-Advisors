@@ -1,12 +1,14 @@
 export type UserRole = "admin" | "general" | null;
 
+export type ProjectStatus = "PENDING" | "NEEDS_REVISION" | "APPROVED" | "REJECTED";
+
 export interface NoteItem {
   id: string;
   author: string;
   content: string;
   sentAt: string;
   sentToLineId: string;
-  deliveryStatus: "SENT" | "SIMULATED" | "FAILED";
+  deliveryStatus: "SENT" | "FAILED";
 }
 
 export interface SubmissionItem {
@@ -17,9 +19,11 @@ export interface SubmissionItem {
   studentName: string;
   studentId: string;
   lineId: string;
+  lineDisplayName?: string;
+  linePictureUrl?: string;
   pdfFileName: string;
   pdfFileUrl: string;
   submittedAt: string;
+  status: ProjectStatus;
   notes: NoteItem[];
 }
-

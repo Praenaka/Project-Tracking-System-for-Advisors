@@ -1,51 +1,32 @@
 import { NextRequest, NextResponse } from "next/server";
-import fs from "fs";
-import path from "path";
 import { SubmissionItem } from "@/lib/types";
 import { sendLineToAdvisor } from "@/lib/line";
-
-const DATA_FILE_PATH = path.join(process.cwd(), "data", "submissions.json");
-const PUBLIC_UPLOADS_DIR = path.join(process.cwd(), "public", "uploads");
-const ROOT_UPLOADS_DIR = path.join(process.cwd(), "uploads");
-
-function ensureDirs() {
-  if (!fs.existsSync(path.dirname(DATA_FILE_PATH))) {
-    fs.mkdirSync(path.dirname(DATA_FILE_PATH), { recursive: true });
-  }
-  if (!fs.existsSync(PUBLIC_UPLOADS_DIR)) {
-    fs.mkdirSync(PUBLIC_UPLOADS_DIR, { recursive: true });
-  }
-  if (!fs.existsSync(ROOT_UPLOADS_DIR)) {
-    fs.mkdirSync(ROOT_UPLOADS_DIR, { recursive: true });
-  }
-  if (!fs.existsSync(DATA_FILE_PATH)) {
-    fs.writeFileSync(DATA_FILE_PATH, JSON.stringify([], null, 2), "utf-8");
-  }
-}
-
-function getSubmissions(): SubmissionItem[] {
-  ensureDirs();
-  try {
-    const raw = fs.readFileSync(DATA_FILE_PATH, "utf-8");
-    return JSON.parse(raw);
-  } catch {
-    return [];
-  }
-}
-
-function saveSubmissions(list: SubmissionItem[]) {
-  ensureDirs();
-  fs.writeFileSync(DATA_FILE_PATH, JSON.stringify(list, null, 2), "utf-8");
-}
+import {
+  getSubmissions,
+  createSubmission,
+  saveUploadedFile,
+  isSupabaseConfigured,
+} from "@/lib/storage";
 
 export async function GET() {
-  const items = getSubmissions();
-  return NextResponse.json({ success: true, data: items });
+  try {
+    const items = await getSubmissions();
+    return NextResponse.json({
+      success: true,
+      storage: isSupabaseConfigured() ? "supabase" : "local",
+      data: items,
+    });
+  } catch (error: any) {
+    console.error("GET Submissions API Error:", error);
+    return NextResponse.json(
+      { success: false, message: error.message || "เกิดข้อผิดพลาดในการโหลดข้อมูล" },
+      { status: 500 }
+    );
+  }
 }
 
 export async function POST(req: NextRequest) {
   try {
-    ensureDirs();
     const formData = await req.formData();
 
     const projectTitle = (formData.get("projectTitle") as string) || "ไม่ระบุชื่อโครงงาน";
@@ -53,28 +34,39 @@ export async function POST(req: NextRequest) {
     const department = (formData.get("department") as string) || "ไม่ระบุสาขา";
     const studentName = (formData.get("studentName") as string) || "ไม่ระบุชื่อ";
     const studentId = (formData.get("studentId") as string) || "ไม่ระบุรหัส";
-    const lineId = (formData.get("lineId") as string) || "";
+    const lineId = ((formData.get("lineId") as string) || "").trim();
+    const lineDisplayName = (formData.get("lineDisplayName") as string) || undefined;
+    const linePictureUrl = (formData.get("linePictureUrl") as string) || undefined;
     const file = formData.get("pdfFile") as File | null;
+
+    if (!lineId || !lineId.startsWith("U") || lineId.length <= 20) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "กรุณาเชื่อมต่อบัญชี LINE ก่อนส่งโครงงาน (ไม่พบ LINE User ID ที่ถูกต้อง)",
+        },
+        { status: 400 }
+      );
+    }
 
     if (!file) {
       return NextResponse.json({ success: false, message: "กรุณาแนบไฟล์ PDF" }, { status: 400 });
     }
 
-    // สร้างชื่อไฟล์ที่ปลอดภัยและไม่ซ้ำ
+    const isPdf =
+      file.name.toLowerCase().endsWith(".pdf") ||
+      file.type === "application/pdf";
+    if (!isPdf) {
+      return NextResponse.json(
+        { success: false, message: "รองรับเฉพาะไฟล์เอกสารนามสกุล .pdf เท่านั้น" },
+        { status: 400 }
+      );
+    }
+
+    // อัปโหลดไฟล์ PDF (ขึ้น Supabase Storage ถาวร หากตั้งค่าไว้)
+    const { fileName, fileUrl } = await saveUploadedFile(file);
+
     const timestamp = Date.now();
-    const sanitizedFileName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const savedFileName = `${timestamp}_${sanitizedFileName}`;
-
-    const buffer = Buffer.from(await file.arrayBuffer());
-
-    // บันทึกลง public/uploads (เพื่อให้เปิดดูผ่าน URL ได้)
-    const publicFilePath = path.join(PUBLIC_UPLOADS_DIR, savedFileName);
-    fs.writeFileSync(publicFilePath, buffer);
-
-    // บันทึกลง root/uploads ตามที่โจทย์ระบุ
-    const rootFilePath = path.join(ROOT_UPLOADS_DIR, savedFileName);
-    fs.writeFileSync(rootFilePath, buffer);
-
     const newSubmission: SubmissionItem = {
       id: `SUB-${timestamp}`,
       projectTitle,
@@ -83,15 +75,16 @@ export async function POST(req: NextRequest) {
       studentName,
       studentId,
       lineId,
-      pdfFileName: file.name,
-      pdfFileUrl: `/uploads/${savedFileName}`,
+      lineDisplayName,
+      linePictureUrl,
+      pdfFileName: fileName,
+      pdfFileUrl: fileUrl,
       submittedAt: new Date().toISOString(),
+      status: "PENDING",
       notes: [],
     };
 
-    const currentList = getSubmissions();
-    currentList.unshift(newSubmission);
-    saveSubmissions(currentList);
+    const savedSubmission = await createSubmission(newSubmission);
 
     // ส่งการแจ้งเตือนไปยัง LINE อาจารย์
     const lineResult = await sendLineToAdvisor({
@@ -101,14 +94,15 @@ export async function POST(req: NextRequest) {
       studentName,
       studentId,
       lineId,
-      pdfFileName: file.name,
-      pdfFileUrl: `/uploads/${savedFileName}`,
+      lineDisplayName,
+      pdfFileName: fileName,
+      pdfFileUrl: fileUrl,
     });
 
     return NextResponse.json({
       success: true,
       message: "บันทึกข้อมูลโครงงานเรียบร้อยแล้ว",
-      data: newSubmission,
+      data: savedSubmission,
       lineResult,
     });
   } catch (error: any) {
@@ -119,4 +113,3 @@ export async function POST(req: NextRequest) {
     );
   }
 }
-

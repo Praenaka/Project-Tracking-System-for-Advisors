@@ -1,5 +1,45 @@
-// ฟังก์ชันจัดการการส่งข้อความผ่าน LINE Messaging API
-// รองรับทั้งการส่ง LINE จริง (เมื่อมี LINE_CHANNEL_ACCESS_TOKEN) และโหมดจำลอง (Simulator)
+// ฟังก์ชันจัดการการส่งข้อความผ่าน LINE Messaging API (ใช้งานจริง)
+
+import fs from "fs";
+import path from "path";
+
+export function getAppUrl(): string {
+  if (process.env.NEXT_PUBLIC_APP_URL && !process.env.NEXT_PUBLIC_APP_URL.includes("localhost")) {
+    return process.env.NEXT_PUBLIC_APP_URL.replace(/\/$/, "");
+  }
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
+  }
+  if (process.env.VERCEL_URL) {
+    return `https://${process.env.VERCEL_URL}`;
+  }
+  return (process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000").replace(/\/$/, "");
+}
+
+// ดึงค่าการตั้งค่า LINE จาก environment หรือไฟล์ .env.local โดยตรง
+function getLineConfig() {
+  let token = process.env.LINE_CHANNEL_ACCESS_TOKEN;
+  let advisorLineId = process.env.LINE_ADVISOR_USER_ID;
+  let liffId = process.env.NEXT_PUBLIC_LIFF_ID;
+
+  if (!token || !advisorLineId || !liffId) {
+    try {
+      const envPath = path.join(process.cwd(), ".env.local");
+      if (fs.existsSync(envPath)) {
+        const raw = fs.readFileSync(envPath, "utf-8");
+        const matchToken = raw.match(/LINE_CHANNEL_ACCESS_TOKEN="?([^"\n\r]+)"?/);
+        const matchAdvisor = raw.match(/LINE_ADVISOR_USER_ID="?([^"\n\r]+)"?/);
+        const matchLiff = raw.match(/NEXT_PUBLIC_LIFF_ID="?([^"\n\r]+)"?/);
+        if (matchToken && !token) token = matchToken[1].trim();
+        if (matchAdvisor && !advisorLineId) advisorLineId = matchAdvisor[1].trim();
+        if (matchLiff && !liffId) liffId = matchLiff[1].trim();
+      }
+    } catch (e) {
+      console.error("Read .env.local error:", e);
+    }
+  }
+  return { token, advisorLineId, liffId };
+}
 
 interface SendAdvisorPayload {
   projectTitle: string;
@@ -8,6 +48,7 @@ interface SendAdvisorPayload {
   studentName: string;
   studentId: string;
   lineId: string;
+  lineDisplayName?: string;
   pdfFileName: string;
   pdfFileUrl: string;
 }
@@ -21,12 +62,11 @@ interface SendStudentPayload {
 
 export async function sendLineToAdvisor(payload: SendAdvisorPayload): Promise<{
   success: boolean;
-  mode: "REAL_LINE" | "SIMULATED";
+  mode: "REAL_LINE";
   message: string;
   details?: any;
 }> {
-  const token = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-  const advisorLineId = process.env.LINE_ADVISOR_USER_ID;
+  const { token, advisorLineId } = getLineConfig();
 
   // ข้อความ Flex Message สวยงามที่จะส่งหาอาจารย์
   const flexMessage = {
@@ -85,7 +125,7 @@ export async function sendLineToAdvisor(payload: SendAdvisorPayload): Promise<{
               },
               {
                 type: "text",
-                text: `• ID Line นักศึกษา: ${payload.lineId}`,
+                text: `• LINE นักศึกษา: ${payload.lineDisplayName ? `${payload.lineDisplayName} ` : ""}(${payload.lineId.startsWith("U") && payload.lineId.length > 20 ? "LIFF เชื่อมต่อสำเร็จ" : payload.lineId})`,
                 size: "sm",
                 color: "#1DB446",
                 weight: "bold",
@@ -111,7 +151,7 @@ export async function sendLineToAdvisor(payload: SendAdvisorPayload): Promise<{
             action: {
               type: "uri",
               label: "🔍 เปิดหน้ารายงานเพื่อตรวจงาน",
-              uri: `${process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"}/report`,
+              uri: `${getAppUrl()}/report`,
             },
           },
         ],
@@ -159,22 +199,21 @@ export async function sendLineToAdvisor(payload: SendAdvisorPayload): Promise<{
     }
   }
 
-  // โหมดจำลอง (Simulated Mode) เมื่อยังไม่ได้ใส่ Token จริง
   return {
-    success: true,
-    mode: "SIMULATED",
-    message: `[จำลอง] ส่งแจ้งเตือนโครงการ "${payload.projectTitle}" เข้า LINE อาจารย์สำเร็จ (จำลองการทำงาน)`,
-    details: flexMessage,
+    success: false,
+    mode: "REAL_LINE",
+    message: "ยังไม่ได้ตั้งค่า LINE_CHANNEL_ACCESS_TOKEN หรือ LINE_ADVISOR_USER_ID",
   };
 }
 
 export async function sendLineToStudent(payload: SendStudentPayload): Promise<{
   success: boolean;
-  mode: "REAL_LINE" | "SIMULATED";
+  mode: "REAL_LINE";
   message: string;
   details?: any;
 }> {
-  const token = process.env.LINE_CHANNEL_ACCESS_TOKEN;
+  const { token, liffId } = getLineConfig();
+  const studentFormUrl = liffId ? `https://liff.line.me/${liffId}` : `${getAppUrl()}/form`;
 
   // ข้อความ Flex Message ส่งกลับหานักศึกษา
   const flexMessage = {
@@ -241,6 +280,22 @@ export async function sendLineToStudent(payload: SendStudentPayload): Promise<{
           },
         ],
       },
+      footer: {
+        type: "box",
+        layout: "vertical",
+        contents: [
+          {
+            type: "button",
+            style: "primary",
+            color: "#2563EB",
+            action: {
+              type: "uri",
+              label: "📝 เปิดหน้าส่งงาน / ส่งฉบับแก้ไข",
+              uri: studentFormUrl,
+            },
+          },
+        ],
+      },
     },
   };
 
@@ -284,12 +339,12 @@ export async function sendLineToStudent(payload: SendStudentPayload): Promise<{
     }
   }
 
-  // โหมดจำลอง (Simulated Mode)
   return {
-    success: true,
-    mode: "SIMULATED",
-    message: `[จำลอง] ส่งโน้ตความคิดเห็นไปยัง ID Line "${payload.studentLineId}" สำเร็จเรียบร้อย`,
-    details: flexMessage,
+    success: false,
+    mode: "REAL_LINE",
+    message: !token
+      ? "ยังไม่ได้ตั้งค่า LINE_CHANNEL_ACCESS_TOKEN"
+      : `ไม่สามารถส่งเข้า LINE ได้ เนื่องจากนักศึกษายังไม่ได้เชื่อมต่อบัญชี LINE (${payload.studentLineId})`,
   };
 }
 
